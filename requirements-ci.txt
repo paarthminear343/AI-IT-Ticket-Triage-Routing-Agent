@@ -1,0 +1,31 @@
+# Minimal dependency set for the CI gate.
+#
+# THIS IS THE WHOLE TRICK THAT MAKES THE PR GATE VIABLE.
+#
+# The full runtime needs Ollama (llama3.1:8b + nomic-embed-text, ~5GB of
+# weights) and faiss-cpu. A GitHub Actions runner has none of it, and
+# installing Ollama and pulling models on every pull request is slow and
+# flaky enough that the check gets disabled within a month -- which is
+# strictly worse than never adding it.
+#
+# So the deterministic layers were deliberately written to depend on
+# nothing heavy:
+#
+#   ingestion/chunking.py   -> langchain-text-splitters only
+#   ingestion/bm25.py       -> pure standard library
+#   ingestion/routing_table.py -> pure standard library
+#   agents/retrieval.py     -> pure standard library (retrievers injected)
+#   config/prompts.py       -> PyYAML only
+#   eval/*                  -> PyYAML only
+#
+# Two packages, a few seconds to install, and the PR gate can still
+# verify chunking, scope assignment, BM25 ranking, rank fusion, doc-type
+# quotas, routing lookups, prompt-registry integrity and the
+# faithfulness scorer.
+#
+# Testability was a design INPUT here, not something retrofitted. The
+# dependency-injection in agents/retrieval.py exists precisely so this
+# file could stay this short.
+
+langchain-text-splitters==0.3.8
+PyYAML==6.0.3

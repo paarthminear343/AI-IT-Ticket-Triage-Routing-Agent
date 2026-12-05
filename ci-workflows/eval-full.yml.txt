@@ -1,0 +1,122 @@
+# =====================================================================
+# .github/workflows/eval-full.yml
+#
+# THE MODEL-DEPENDENT EVAL. NOT a merge blocker, by design.
+#
+# This runs the real pipeline -- both LLM calls, real embeddings, real
+# hybrid retrieval -- over the golden set and gates on the `full`
+# profile in eval/thresholds.yaml.
+#
+# WHY IT IS NOT ON pull_request
+# -----------------------------
+# Three reasons, and it is worth being able to state all three:
+#
+# 1. COST/TIME. Pulling llama3.1:8b and nomic-embed-text is ~5GB, then
+#    22 tickets x 2 LLM calls on CPU. Ten-plus minutes per run on a
+#    hosted runner, on every push.
+#
+# 2. FLAKINESS. Even at temperature 0, llama.cpp batching and hardware
+#    differences can flip a borderline token. A gate that fails ~1 run
+#    in 20 for no reproducible reason trains everyone to hit re-run
+#    without reading it, which destroys the value of every OTHER gate in
+#    the repo. A flaky blocking check is worse than no check.
+#
+# 3. WRONG SIGNAL FOR A CODE REVIEW. A model-quality number moving is
+#    usually information about the MODEL or the PROMPT, not about
+#    whether this diff is safe to merge. Deterministic regressions
+#    belong on the PR; quality drift belongs on a dashboard and a
+#    schedule.
+#
+# So: scheduled + manual, results published as an artifact, and a
+# failure opens a conversation rather than blocking a merge.
+#
+# RUNNER OPTIONS
+# --------------
+# `ubuntu-latest` works but is slow on CPU. If this project were real,
+# the right answer is a self-hosted runner with the models already
+# resident -- switch `runs-on` and delete the model-pull step. That is a
+# one-line change precisely because the eval harness does not care where
+# Ollama is.
+# =====================================================================
+
+name: eval-full
+
+on:
+  workflow_dispatch:
+    inputs:
+      decide_prompt_version:
+        description: "Pin a decide prompt version (blank = whichever is active)"
+        required: false
+        default: ""
+  schedule:
+    # 04:00 UTC Mondays -- weekly drift check, off the critical path.
+    - cron: "0 4 * * 1"
+
+jobs:
+  full-eval:
+    name: Full pipeline eval (Ollama)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama and pull models
+        run: |
+          ollama serve &
+          # Poll rather than `sleep 10` -- a fixed sleep is either wasted
+          # time or an intermittent failure, and usually both.
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:11434 >/dev/null && break
+            sleep 2
+          done
+          ollama pull nomic-embed-text
+          ollama pull llama3.1:8b
+
+      - name: Build indexes
+        # The FAISS index, BM25 index and routing table are build
+        # artifacts derived from data/raw/, not committed files. Building
+        # them here also proves the ingestion path works from a clean
+        # checkout -- and the routing-table validation inside it will
+        # fail this step outright if any (category, severity) row is
+        # missing.
+        run: python -m ingestion.build_index
+
+      - name: Full eval
+        run: |
+          ARGS=""
+          if [ -n "${{ github.event.inputs.decide_prompt_version }}" ]; then
+            ARGS="--prompt-version-decide ${{ github.event.inputs.decide_prompt_version }}"
+          fi
+          python -m eval.run_eval $ARGS --json eval/reports/full.json
+
+      - name: Publish summary
+        if: always()
+        run: |
+          {
+            echo "## Full eval"
+            echo '```'
+            tail -n 40 eval/reports/full.json 2>/dev/null || echo "no report produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-eval-report
+          path: eval/reports/full.json
+          if-no-files-found: ignore

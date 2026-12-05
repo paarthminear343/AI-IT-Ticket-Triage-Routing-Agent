@@ -1,0 +1,158 @@
+# =====================================================================
+# .github/workflows/eval.yml
+#
+# THE PR GATE.
+#
+# The hard problem with CI for a local-LLM RAG project is that the
+# obvious approach does not work. Running the real pipeline needs Ollama
+# with llama3.1:8b and nomic-embed-text -- roughly 5GB of weights that a
+# GitHub Actions runner does not have. Installing Ollama and pulling
+# models on every pull request means multi-minute jobs, flaky network
+# pulls, and a cache that invalidates on every model bump. In practice
+# that check gets marked `continue-on-error` within a month and then
+# ignored, which is worse than never adding it: it looks like coverage
+# and provides none.
+#
+# The resolution is to split the eval BY DEPENDENCY rather than by
+# importance, and gate on the half that needs no model:
+#
+#   * chunking + scope assignment      deterministic
+#   * BM25 ranking                     deterministic
+#   * reciprocal rank fusion           deterministic
+#   * doc-type quotas + backfill       deterministic
+#   * routing-table parse + lookup     deterministic
+#   * prompt registry integrity        deterministic
+#   * faithfulness scorer              deterministic
+#   * golden-set integrity             deterministic
+#
+# That is most of what actually breaks a RAG pipeline. A chunk id
+# changing, a scope rule inverting, a routing row disappearing, a
+# retriever silently returning nothing -- none of those need a model to
+# detect, and all of them are invisible in manual testing because the
+# system keeps producing plausible-looking answers.
+#
+# The model-dependent eval lives in eval-full.yml, runs on demand or on
+# a schedule, and is not a merge blocker.
+#
+# Total runtime here: a few seconds.
+# =====================================================================
+
+name: eval
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  offline-gate:
+    name: Deterministic tests + offline eval
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install CI dependencies
+        # Two packages. See requirements-ci.txt for why this can be so
+        # small -- it is a consequence of deliberate design, not luck.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Verify no heavy imports leaked into the testable layers
+        # A guard on the property that makes this whole workflow
+        # possible. If someone adds `import faiss` to chunking.py or
+        # agents/retrieval.py, the CI gate silently stops being runnable
+        # -- and the natural "fix" is to weaken the gate. Catch the
+        # regression at its cause instead.
+        run: |
+          python - <<'PY'
+          import importlib, sys
+          FORBIDDEN = {"faiss", "ollama", "langchain_ollama",
+                       "langchain_community", "streamlit", "langgraph"}
+          MODULES = ["ingestion.chunking", "ingestion.bm25",
+                     "ingestion.routing_table", "agents.retrieval",
+                     "config.prompts", "config.settings",
+                     "eval.metrics", "eval.faithfulness",
+                     # Observability is held to the same rule: if tracing
+                     # could only be tested with a running model, it would
+                     # never be tested at all.
+                     "observability.trace", "observability.report",
+                     "observability.grounding"]
+          for name in MODULES:
+              importlib.import_module(name)
+          leaked = FORBIDDEN & set(sys.modules)
+          if leaked:
+              print(f"FAIL: heavy dependencies imported by the CI-testable "
+                    f"layers: {sorted(leaked)}")
+              print("These layers must stay importable without a model, or "
+                    "the PR gate cannot run.")
+              sys.exit(1)
+          print(f"OK: {len(MODULES)} modules import cleanly with no heavy deps")
+          PY
+
+      - name: Unit tests
+        # stdlib unittest, so this needs no test-runner dependency.
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Offline eval (gated)
+        # Exits non-zero when any threshold in eval/thresholds.yaml
+        # (profile: offline) is violated. That exit code is the entire
+        # mechanism by which a regression blocks a merge.
+        run: python -m eval.run_offline_eval --json eval/reports/offline.json
+
+      - name: Publish eval summary
+        if: always()
+        run: |
+          {
+            echo "## Offline eval"
+            echo '```'
+            python -m eval.run_offline_eval 2>&1 | tail -n 25 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-eval-report
+          path: eval/reports/offline.json
+          if-no-files-found: ignore
+
+  dependency-completeness:
+    name: requirements.txt actually installs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      # Catches the exact bug found while adding CI: ollama,
+      # python-dotenv and PyYAML were imported by the code but missing
+      # from requirements.txt. Everything worked locally because they
+      # were present as transitive dependencies of something else. A
+      # fresh clone crashed on import. This job starts from nothing, so
+      # it cannot be fooled the same way.
+      - name: Install the declared runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Import every module that does not require a running model
+        run: |
+          python -c "
+          import config.settings, config.prompts
+          import ingestion.chunking, ingestion.bm25, ingestion.routing_table
+          import agents.retrieval, agents.graph_state
+          import eval.metrics, eval.faithfulness
+          import observability.trace, observability.report, observability.grounding
+          print('all model-independent modules import from a clean install')
+          "

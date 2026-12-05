@@ -1,0 +1,365 @@
+# =====================================================================
+# eval/thresholds.yaml — the pass/fail contract
+#
+# TWO PROFILES, AND WHY
+# ---------------------
+# The obvious design is one eval that runs everywhere. It does not
+# survive contact with CI: the full pipeline needs Ollama with
+# llama3.1:8b and nomic-embed-text, and a GitHub Actions runner has
+# neither. Installing Ollama and pulling ~5GB of weights on every pull
+# request is slow, flaky, and expensive enough that the check gets
+# disabled within a month -- which is worse than not having it.
+#
+# So the eval is split by DEPENDENCY, not by importance:
+#
+#   offline -- everything measurable without a model: chunking, scope
+#              assignment, BM25 retrieval, rank fusion, doc-type quotas,
+#              routing-table lookup, prompt-registry integrity, and the
+#              faithfulness scorer itself. Runs in seconds on any
+#              runner. THIS is the PR gate.
+#
+#   full    -- the whole pipeline including both LLM calls. Run locally
+#              before a release and on a schedule. Its thresholds are
+#              looser and its numbers move with model version, sampling,
+#              and prompt edits.
+#
+# The split is not a compromise, it is the correct decomposition. Most
+# of the regressions that actually break this system -- a chunk id
+# changing, a scope rule inverting, a routing row disappearing, a
+# retriever silently returning nothing -- are deterministic and provable
+# without a model. Gating those on every PR catches the majority of real
+# breakage at ~5 seconds per run.
+#
+# ON SETTING NUMBERS
+# ------------------
+# Thresholds are floors that encode "we already achieve this and must
+# not regress", NOT aspirations. A threshold above current performance
+# fails the build on day one, gets overridden "just this once", and is
+# then ignored permanently. Measure first, then set the floor slightly
+# below the measurement, then ratchet it up as the system improves.
+# =====================================================================
+
+offline:
+  # Retrieval must surface the chunk that contains the answer. Sparse-
+  # only (no embeddings available in CI), so this floor is deliberately
+  # below the hybrid number -- it measures "BM25 alone still finds it",
+  # which is exactly the guarantee the sparse half is there to provide.
+  retrieval_recall:
+    min: 0.85
+
+  # Recall attributable to the RETRIEVERS, before the doc-type quota
+  # backfills anything. Gated separately because the backfill otherwise
+  # absorbs retriever decay invisibly: breaking the BM25 tokenizer made
+  # BM25 miss the Wi-Fi guide entirely, the backfill inserted it anyway,
+  # and final recall stayed at 1.00 with the gate green. If you have a
+  # safety net, measure what it is catching.
+  ranked_recall:
+    min: 0.80
+
+  # A ticket that retrieved NONE of its required chunks is a hard
+  # failure, whatever the average says. A mean over a growing corpus
+  # gets progressively better at hiding a single catastrophic case --
+  # gate the tail explicitly, not just the centre.
+  n_tickets_zero_ranked_recall:
+    max: 0
+
+  # At least one GLOBAL-scope policy chunk (the severity definitions,
+  # SLAs, escalation rules) must reach every single ticket. This is the
+  # direct regression gate for the category-scope bug. context_complete_rate
+  # below does NOT catch it -- it checks doc_type shape, which stayed
+  # "complete" while the severity definitions vanished.
+  global_policy_rate:
+    min: 1.0
+
+  # Every ticket's context must contain policy AND routing AND
+  # self-service. This is the regression gate for the scope bug: if
+  # someone reintroduces category-only filtering, global policy chunks
+  # vanish and this drops immediately.
+  context_complete_rate:
+    min: 1.0
+
+  # Routing is a deterministic table lookup. Anything below 1.0 is a
+  # broken table or a broken parser, never a model being unlucky.
+  routing_accuracy:
+    min: 1.0
+
+  # Every route must come from the prebuilt table, never from scanning
+  # retrieved chunks and never from the hardcoded fallback.
+  routing_from_table_rate:
+    min: 1.0
+
+full:
+  # =====================================================================
+  # CALIBRATED FROM A REAL MEASUREMENT, not estimated.
+  #
+  # Baseline run: 22/22 golden tickets, classify@v1 + decide@v1,
+  # llama3.1:8b + nomic-embed-text, 101s/ticket, 37 min total.
+  # Report: eval/reports/full-v2.json
+  #
+  # These were previously GUESSES written before any model had been run.
+  # Every floor below is now set beneath something actually observed.
+  #
+  # TWO DIFFERENT KINDS OF METRIC, GATED DIFFERENTLY
+  # ------------------------------------------------
+  # Model-dependent metrics (category, severity, resolvability) vary
+  # run to run even at temperature 0 -- llama.cpp batching is not
+  # bit-deterministic, and a borderline ticket can flip. On a 22-ticket
+  # set ONE flipped ticket moves a rate by 0.045, so these get roughly
+  # 0.10 of headroom below the measurement. Any less and the gate fails
+  # on noise, gets overridden, and stops being believed.
+  #
+  # Code-determined metrics (routing, context completeness, global
+  # policy grounding) do NOT vary. They are pure functions of chunking,
+  # filtering and a table lookup. Those are gated at exactly 1.0,
+  # because anything below it is a bug and there is no noise to absorb.
+  #
+  # That distinction is the whole reason these live in one file but do
+  # not share a policy: giving a deterministic metric slack hides real
+  # breakage, and demanding determinism from a model produces a flaky
+  # gate nobody trusts.
+  # =====================================================================
+
+  # --- Model-dependent: floors with headroom for run-to-run variance ---
+
+  category_accuracy:            # measured 1.000
+    min: 0.85
+
+  # Exact-match is held well below `acceptable` on purpose. Severity has
+  # genuine judgement calls in it, and demanding exactness would just
+  # pressure you into relabelling the golden set to match the model --
+  # which is measuring your own labels, not the system.
+  severity_exact_accuracy:      # measured 0.818
+    min: 0.70
+  severity_acceptable_accuracy: # measured 0.909
+    min: 0.80
+
+  # Ordinal distance, not just accuracy. This is what separates "off by
+  # one tier" from "called a Critical outage Low". The one current miss
+  # (ACC-02, High -> Critical) is distance 1 and errs toward MORE urgent,
+  # which is the safe direction for triage.
+  severity_mean_distance:       # measured 0.182
+    max: 0.50
+
+  resolvability_accuracy:       # measured 0.955
+    min: 0.85
+
+  # --- The hard one: zero tolerance, unchanged, and never relaxed ---
+  #
+  # This sat at 2 in the first baseline. It reached 0 by FIXING TWO
+  # DEFECTS IN THE KNOWLEDGE BASE -- a self-contradiction about whether
+  # an unsolicited password-reset email is self-serviceable, and an
+  # unresolved "if your company has one" conditional that made an
+  # escalation rule unevaluable.
+  #
+  # It did NOT reach 0 by moving this number. That distinction is the
+  # entire point of a gate. A false resolve means the employee is told
+  # to fix something they cannot, no ticket is created, no team is
+  # notified, and no SLA applies. It is a bug to fix, never a bar to
+  # lower.
+  false_resolve_count:          # measured 0
+    max: 0
+
+  # --- Retrieval: high floors, because these ARE close to deterministic ---
+
+  retrieval_recall:             # measured 1.000
+    min: 0.90
+  ranked_recall:                # measured 1.000
+    min: 0.90
+
+  # The tail, not the mean. A single ticket that retrieved NONE of its
+  # required chunks is a hard failure whatever the average says -- and a
+  # mean gets progressively BETTER at hiding one as the golden set grows.
+  n_tickets_zero_ranked_recall: # measured 0
+    max: 0
+
+  # --- Code-determined: gated at exactly 1.0, no slack ---
+
+  # Regression gate for the category-scope bug. If someone reintroduces
+  # category-only filtering, the severity definitions vanish from every
+  # ticket and this drops immediately. context_complete_rate does NOT
+  # catch that -- it checks doc_type shape, which stayed "complete"
+  # while the definitions were gone.
+  global_policy_rate:           # measured 1.000
+    min: 1.0
+  context_complete_rate:        # measured 1.000
+    min: 1.0
+
+  # Routing is an exact table lookup validated at build time. Below 1.0
+  # is a broken table or a broken parser, never a model being unlucky.
+  routing_accuracy:             # measured 1.000
+    min: 1.0
+  routing_from_table_rate:      # measured 1.000
+    min: 1.0
+
+  # --- Faithfulness ---
+
+  # Measured 1.000 across 22 tickets with ZERO unsupported claims: no
+  # invented SLAs, no fabricated channels, no phantom teams. Held at 0.90
+  # rather than 1.0 so a single borderline quote cannot fail a build.
+  faithfulness_mean:            # measured 1.000
+    min: 0.90
+
+  # Guards against passing the mean while one answer is badly ungrounded.
+  # One answer citing an SLA that does not exist is a real defect, and a
+  # 22-ticket mean absorbs it invisibly.
+  faithfulness_min:             # measured 1.000
+    min: 0.60
+
+  # COVERAGE, not correctness. 9 of 22 answers scored faithfulness 1.00
+  # the way an EMPTY TEST SUITE passes -- they made no claim specific
+  # enough to verify (no quoted policy span, no duration, no channel, no
+  # team). They may well be grounded; nothing proves they are.
+  #
+  # Gated as a ratchet with slack: it must not get WORSE. Driving it DOWN
+  # is exactly what decide@v2 is for, since requiring a quoted policy
+  # span converts an unverifiable answer into a verifiable one. Tighten
+  # this after the A/B, not before.
+  n_tickets_no_checkable_claims:  # measured 9 of 22
+    max: 13
+
+
+# =====================================================================
+# ops — PHASE 3: REGRESSION GATING ON OPERATIONAL METRICS
+#
+# Checked by:  python3 -m observability.report --gate
+# Read from:   observability/traces/traces.jsonl
+#
+# WHY THESE LIVE IN THE SAME FILE AS THE QUALITY THRESHOLDS
+# ---------------------------------------------------------
+# Because they are the same kind of thing. "Answers got less grounded"
+# and "answers got twice as slow" are both regressions, both caused by
+# the same kinds of change, and both worth blocking a merge for. Two
+# threshold files would mean two formats, two engines, and two places to
+# forget to look.
+#
+# They are gated by eval/metrics.py's evaluate_gate -- the exact function
+# the quality gate uses -- so they inherit its rules for free, including
+# "a metric named here but missing from the summary is a FAILURE, not a
+# pass". That rule stops someone deleting a metric and turning its gate
+# green.
+#
+# WHY THESE CANNOT RUN IN THE PR GATE
+# -----------------------------------
+# Every number below requires actually running llama3.1:8b, because
+# latency and token counts are properties of a real model call. A GitHub
+# runner has no Ollama. So:
+#
+#   eval.yml       (per PR, ~5s, no model)  -> deterministic quality only
+#   ops gate       (local / scheduled)      -> these
+#
+# That is the same split the eval already uses, and for the same reason:
+# a gate that needs a 5GB model download on every pull request gets
+# switched off within a month, and a disabled gate is worse than an
+# absent one because it looks like coverage.
+#
+# ON SETTING THESE NUMBERS
+# ------------------------
+# Every value below is a PLACEHOLDER until you have run enough traces to
+# measure your own machine. Latency in particular is hardware, not code:
+# the same commit is several times slower on a laptop that has fallen
+# back to CPU. Run the report, read the real p50/p95, then set each floor
+# a little beyond it -- exactly the way the `full` thresholds were
+# calibrated from two real runs.
+#
+# A threshold set from a guess fails on day one, gets overridden once,
+# and is ignored forever after.
+# =====================================================================
+
+ops:
+  # -------------------------------------------------------------------
+  # LATENCY: DELIBERATELY NOT GATED. STATUS: UNCALIBRATED.
+  #
+  # The thresholds below are commented out, and that is a decision, not
+  # an omission. Writing `max: 300` from a guess produces a number that
+  # looks authoritative and enforces nothing -- the first measurement was
+  # p95 = 136s against a guessed ceiling of 300s, which is 2.2x of
+  # headroom. Latency could double and the gate would stay green while
+  # appearing to protect something.
+  #
+  # WHY THE MEASUREMENT ISN'T READY YET:
+  #
+  #   1. SAMPLE SIZE. p95 needs 20+ traces. At n=6 the "p95" is
+  #      arithmetically identical to the maximum -- a single request, not
+  #      a distribution.
+  #
+  #   2. COLD STARTS DOMINATE. Observed classify p50 = 6.4s against
+  #      p95 = 44.3s on identical work: that is llama3.1:8b being loaded
+  #      into memory on the first request, not the pipeline being slow.
+  #      NET-01 took 137s alone and ~90s inside a batch -- the SAME
+  #      ticket, differing only in whether the model was already warm.
+  #
+  #   3. THE POPULATIONS DIFFER. An eval batch amortises one model load
+  #      across 22 tickets. Real traffic is spiky and pays it repeatedly.
+  #      So a latency floor calibrated from eval traces UNDERSTATES what
+  #      a user experiences, and would need slack for that -- another
+  #      reason not to guess at the number.
+  #
+  #   4. IT IS HARDWARE, NOT CODE. The same commit is several times
+  #      slower on a laptop that has fallen back to CPU. A latency
+  #      threshold is a statement about a machine.
+  #
+  # TO ENABLE: run the full 22-ticket eval, read the real p50/p95 from
+  # `python3 -m observability.report`, uncomment these, and set each a
+  # little beyond the measurement. observability/report.py additionally
+  # refuses to enforce them below 20 traces even if uncommented, so
+  # enabling them early fails safe rather than fails loudly.
+  #
+  # latency_p50:
+  #   max: <MEASURE FIRST>
+  # latency_p95:
+  #   max: <MEASURE FIRST>
+  # -------------------------------------------------------------------
+
+  # --- Gated now: metrics that need no percentile ---
+
+  # Context size regressions are silent and cumulative: every prompt
+  # tweak that adds a paragraph, every retrieval change that raises k,
+  # costs tokens on EVERY request forever. This is the ratchet that makes
+  # that visible, and it is the cost metric that actually means something
+  # locally, since the dollar figure is hypothetical.
+  #
+  # CALIBRATED, loosely, from 6 traces: mean 1736.5 tokens/request. Set at
+  # 2600 -- roughly 50% headroom. Deliberately erring TIGHT rather than
+  # loose, because the two failure modes are not symmetric: a threshold
+  # set too tight fails visibly on the next run and gets corrected in
+  # minutes, while one set too loose never fires and is never noticed.
+  # The previous value of 6000 was 3.5x the measurement and could not
+  # have caught a near-quadrupling of context size.
+  #
+  # A mean is stable at small n in a way a percentile is not -- context
+  # here is bounded by k=10 chunks, so per-request variation is small.
+  # That is why this can be gated at n=6 and latency cannot.
+  #
+  # Ratchet this DOWN after a full 22-ticket run.
+  mean_tokens_per_request:
+    max: 2600
+
+  # Degradation = retries, fallbacks, missing indexes. NOT wrong answers.
+  # A small non-zero rate is normal (an occasional JSON retry); a jump
+  # means something upstream broke and is being quietly papered over.
+  #
+  # A rate over requests, so no percentile is involved. Note that at small
+  # n this is coarse: with 6 traces a single degraded request scores
+  # 0.167 and trips this. That is arguably the correct outcome -- 1 in 6
+  # requests retrying IS worth stopping for -- but it is why the report
+  # refuses to gate anything below 5 traces at all.
+  degradation_rate:
+    max: 0.15
+
+  # Grounding measured on LIVE traffic, using the same scorer the eval
+  # uses on labelled tickets. Held below the eval's 0.90 because live
+  # tickets are unlabelled and arbitrarily weird, whereas the golden set
+  # is curated.
+  #
+  # Held back automatically until at least 5 answers have actually been
+  # SCORED -- which is a different count from the number of traces, since
+  # a trace written before the scorer was wired in carries no score.
+  # Gating a mean over one scored answer is gating a single sample.
+  grounding_mean:
+    min: 0.85
+
+  # The tail that the mean hides, and the cheapest one to state: one
+  # answer citing an SLA that does not exist is a real defect, and a mean
+  # absorbs it invisibly. Same reasoning as faithfulness_min in `full`.
+  grounding_min:
+    min: 0.60
