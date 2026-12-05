@@ -1,6 +1,6 @@
 # AI IT Ticket Triage and Routing Agent
 
-**Developed by Disha Gokhale**
+**Developed by Paarth Minear**
 
 ---
 
