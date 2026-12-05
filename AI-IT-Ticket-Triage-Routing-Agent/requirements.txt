@@ -1,0 +1,36 @@
+# Runtime dependencies, pinned to the versions this project is developed
+# and tested against.
+#
+# NOTE: ollama, python-dotenv and PyYAML were imported by the code but
+# absent from this file. They happened to be present in the local venv as
+# transitive dependencies, so nothing failed locally -- but a fresh
+# `pip install -r requirements.txt` produced an environment that crashed
+# on import. That class of bug only shows up on someone else's machine,
+# which is the worst place to find it. CI catches it, because a runner
+# starts from nothing every single time.
+
+langchain==0.3.7
+langchain-community==0.3.7
+langchain-ollama==0.2.0
+langchain-text-splitters==0.3.8
+langgraph==0.2.53
+faiss-cpu==1.9.0.post1
+streamlit==1.40.1
+requests==2.34.2
+
+# Imported directly by agents/nodes.py -- the Decide node bypasses
+# LangChain's wrapper and calls Ollama's native client so it can pass a
+# JSON schema straight to `format=` for true constrained decoding.
+ollama==0.6.2
+
+# Imported directly by config/settings.py to load .env
+python-dotenv==1.2.2
+
+# Imported by config/prompts.py (the prompt registry) and by the eval
+# harness (thresholds.yaml).
+PyYAML==6.0.3
+
+# Pydantic arrives via LangChain, but graph_state.py and nodes.py import
+# it directly and depend on StrictBool specifically -- pin it rather than
+# inherit whatever a transitive resolution happens to pick.
+pydantic==2.13.4
